@@ -257,8 +257,9 @@ Battery properties optionally accept two sizing declarations that turn fixed rat
     },
 
     // Optional: optimizer sizes energy capacity (MWh) in [0, capacity].
-    // Currently restricted: periods "horizon", exactly one tariff with
-    // reserved_price only (EUR/MWh).
+    // Full reservation form accepted (menus, bounds, periodic billing);
+    // periods "horizon" with reserved_price tiers (EUR/MWh) is the
+    // one-shot CAPEX case.
     "capacity_sizing": {
       "periods": "horizon",
       "tariffs": [{"name": "capex", "reserved_price": 30000.0, "peak_price": 0.0}]
@@ -268,7 +269,7 @@ Battery properties optionally accept two sizing declarations that turn fixed rat
 ```
 
 - `power_sizing`: the sized installed power caps both charge and discharge. With `periods: "horizon"` the tariff menu acts as one-shot investment cost tiers (EUR/MW); the cheapest tier applies.
-- `capacity_sizing`: prices the sized energy capacity linearly (EUR/MWh). Richer forms (menus, bounds, periodic billing) are rejected with HTTP 400 and will be enabled in a future release.
+- `capacity_sizing`: sizes the energy capacity with the same tariff semantics (EUR/MWh). An optimizer-sized capacity must start empty: `initial_soc` defaults to 0 for sizing runs and must not be set above 0 unless `reserved` fixes the capacity; SOC anchor points cannot be combined with `capacity_sizing`.
 - Sizing results are reported per device in `capacity_reservations` (section 2.7).
 
 #### 2.3.2 CHP (Combined Heat and Power)
@@ -739,7 +740,7 @@ Device schedules are organized by site. When multiple sites are optimized togeth
           "ancillary_reservations": {
             "mfrr_plus": [0, 0, 1.5, 1.5, ...]     // MW, 96 or 24 values
           }
-        }
+        },
         "ElectricityImport": {
           "flows": {
             "electricity": [0.0, 3.5, 2.0, ...]
@@ -750,14 +751,14 @@ Device schedules are organized by site. When multiple sites are optimized togeth
               "kind": "capacity_reservation",      // "power_sizing" | "capacity_sizing" | "capacity_reservation"
               "material": "electricity",
               "reserved": 5.0,                     // Contracted or optimizer-sized capacity (MW; MWh for capacity_sizing)
-              "total_payment": 5150000.0,          // Sum of all period payments (EUR)
+              "total_payment": 6295000.0,          // Sum of all period payments (EUR; 12 monthly periods, one shown)
               "periods": [
                 {
                   "start": "2027-01-01T00:00:00+01:00",  // ISO 8601, billing timezone
                   "end": "2027-02-01T00:00:00+01:00",
                   "peak": 4.2,                     // Measured peak in the period (MW)
                   "tariff": "T1",                  // Selected tariff (null for unpriced limits)
-                  "payment": 430000.0              // EUR billed for this period
+                  "payment": 556000.0              // 86000*5.0 + 30000*4.2 (T1 reserved + peak charge)
                 }
               ]
             }
@@ -905,7 +906,7 @@ Create operational schedule with locked ancillary reservations.
 | `devices[].schedule` | Allowed | Allowed |
 | `locked_reservations` | Allowed | **Forbidden** (must be null/omitted) |
 | `devices[].properties.capacity_reservation` / `power_sizing` / `capacity_sizing` | **Forbidden** (403) | Allowed (see 2.3.11) |
-| `investment_parameters` | Ignored | Recommended (`discount_rate`, `project_lifetime_years`) |
+| `investment_parameters` | Accepted (adds `investment_metrics` to the result) | Recommended (`discount_rate`, `project_lifetime_years`) |
 | `optimization_config.time_limit_seconds` | ≤ 300 | ≤ 900 |
 
 **Investment parameters:** `investment_parameters` carries the global financial inputs only: `discount_rate` (0-0.5) and `project_lifetime_years` (1-50), both required when the object is present. When provided, the response includes `investment_metrics` with `annual_revenue_by_year` / `annual_costs_by_year`; the annual costs include all capacity-reservation charges (attributed to the year containing each billing period's start). NPV/IRR are computed client-side.
