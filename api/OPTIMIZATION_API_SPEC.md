@@ -751,7 +751,7 @@ Device schedules are organized by site. When multiple sites are optimized togeth
               "kind": "capacity_reservation",      // "power_sizing" | "capacity_sizing" | "capacity_reservation"
               "material": "electricity",
               "reserved": 5.0,                     // Contracted or optimizer-sized capacity (MW; MWh for capacity_sizing)
-              "total_payment": 6295000.0,          // Sum of all period payments (EUR; 12 monthly periods, one shown)
+              "total_payment": 6672000.0,          // Sum of all period payments (EUR; 12 monthly periods, one shown)
               "periods": [
                 {
                   "start": "2027-01-01T00:00:00+01:00",  // ISO 8601, billing timezone

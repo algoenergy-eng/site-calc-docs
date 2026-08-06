@@ -253,10 +253,10 @@ Or manually ensure both files have the same version.
 
 | Package | Version | Tag | Registry |
 |---------|---------|-----|----------|
-| Core Library | 1.2.1 | - | private |
-| Server | 1.2.0 | v1.2.0 | - |
-| Investment Client | 1.2.8 | v1.2.8 | PyPI |
-| Operational Client | 1.2.0 | - | PyPI |
+| Core Library | 1.3.0 | - | private |
+| Server | 1.3.0 | - | - |
+| Investment Client | 1.3.0 | 1.3.0 | PyPI |
+| Operational Client | 0.3.1 | - | PyPI (own versioning line, decoupled from the minor lock) |
 
 ---
 
@@ -264,6 +264,8 @@ Or manually ensure both files have the same version.
 
 | Version | Date | Changes |
 |---------|------|---------|
+| 1.3.0 | 2026-08-04 | Capacity reservations (grid capacity tariffs incl. CZ monthly T1/T2), battery power and energy investment sizing, cz_distribution_import device, per-device investment costs, slim InvestmentParameters |
+| 1.2.9 | - | Profile-based device types, Photovoltaic split into steerable/nonsteerable (investment client; not published, superseded by 1.3.0) |
 | 1.2.8 | 2026-02-06 | Remove visualization dashboard, fix CSV metadata row count (investment client patch) |
 | 1.2.7 | 2026-02-05 | fetch_url MCP tool, set_timespan intervals param (investment client patch) |
 | 1.2.6 | 2026-02-05 | Interactive HTML visualization dashboard (investment client patch, later removed in 1.2.8) |
