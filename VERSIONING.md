@@ -264,7 +264,7 @@ Or manually ensure both files have the same version.
 
 | Version | Date | Changes |
 |---------|------|---------|
-| 1.3.0 | 2026-08-04 | Capacity reservations (grid capacity tariffs incl. CZ monthly T1/T2), battery power and energy investment sizing, cz_distribution_import device, per-device investment costs, slim InvestmentParameters |
+| 1.3.0 | 2026-08-04 | Capacity reservations (grid capacity tariffs incl. CZ monthly T1/T2), battery power and energy investment sizing, cz_distribution_import device, per-device investment costs, slim InvestmentParameters; removed market unit-cost fields (max_import_unit_cost/max_export_unit_cost); capacity reservations unsupported on gas_import/heat_export; annual_costs_by_year now includes capacity-reservation charges |
 | 1.2.9 | - | Profile-based device types, Photovoltaic split into steerable/nonsteerable (investment client; not published, superseded by 1.3.0) |
 | 1.2.8 | 2026-02-06 | Remove visualization dashboard, fix CSV metadata row count (investment client patch) |
 | 1.2.7 | 2026-02-05 | fetch_url MCP tool, set_timespan intervals param (investment client patch) |

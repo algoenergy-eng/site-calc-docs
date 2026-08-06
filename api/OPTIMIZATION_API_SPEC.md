@@ -485,7 +485,7 @@ Semantics:
 - The watched flow can never exceed the reserved capacity `R`.
 - Per billing period, the charge is `fixed_price + reserved_price * R + peak_price * peak`; with several tariffs the cheapest one applies automatically each period.
 - Every billing period intersecting the optimization horizon is billed in full (no proration at the horizon edges) -- mind short horizons with `calendar_month` periods.
-- Optimizing `R` (`reserved: null`) requires every tariff to carry a positive `reserved_price`.
+- Optimizing `R` (`reserved: null`) requires a non-empty tariff menu in which every tariff carries a positive `reserved_price`; an empty `tariffs` list is valid only together with a fixed `reserved` value (unpriced hard limit).
 - Validation errors return HTTP 400 with the device name; operational clients receive HTTP 403 for any reservation property.
 
 ### 2.4 Site Definition
@@ -1015,6 +1015,11 @@ For Use Case 2:
     },
     "summary": {
       /* Optimization summary */
+    },
+    "investment_metrics": {
+      /* Present when the request carried investment_parameters (see 3.2):
+         annual_revenue_by_year, annual_costs_by_year, total_revenue_10y,
+         total_costs_10y; npv/irr are computed client-side */
     }
   }
 }
