@@ -236,6 +236,42 @@ For multi-year optimization horizons, SOC anchors help guide the solver by forci
 
 Both fields are optional and only recommended for investment planning with horizons exceeding 2 years.
 
+**Capacity Sizing (Investment Clients):**
+
+Battery properties optionally accept two sizing declarations that turn fixed ratings into optimizer decisions (see section 2.3.11 for the `CapacityReservation` object):
+
+```json
+{
+  "properties": {
+    "capacity": 8.0,           // Sizing ceiling (MWh) when capacity_sizing is set
+    "max_power": 10.0,         // Sizing ceiling (MW) when power_sizing is set
+    "efficiency": 0.92,
+
+    // Optional: optimizer sizes installed power (MW) in [0, max_power]
+    "power_sizing": {
+      "periods": "horizon",
+      "tariffs": [
+        {"name": "string-inverter", "reserved_price": 95000.0, "peak_price": 0.0},
+        {"name": "central-inverter", "reserved_price": 70000.0, "peak_price": 0.0, "fixed_price": 40000.0}
+      ]
+    },
+
+    // Optional: optimizer sizes energy capacity (MWh) in [0, capacity].
+    // Full reservation form accepted (menus, bounds, periodic billing);
+    // periods "horizon" with reserved_price tiers (EUR/MWh) is the
+    // one-shot CAPEX case.
+    "capacity_sizing": {
+      "periods": "horizon",
+      "tariffs": [{"name": "capex", "reserved_price": 30000.0, "peak_price": 0.0}]
+    }
+  }
+}
+```
+
+- `power_sizing`: the sized installed power caps both charge and discharge. With `periods: "horizon"` the tariff menu acts as one-shot investment cost tiers (EUR/MW); the cheapest tier applies.
+- `capacity_sizing`: sizes the energy capacity with the same tariff semantics (EUR/MWh). An optimizer-sized capacity must start empty: `initial_soc` defaults to 0 for sizing runs and must not be set above 0 unless `reserved` fixes the capacity; SOC anchor points cannot be combined with `capacity_sizing`.
+- Sizing results are reported per device in `capacity_reservations` (section 2.7).
+
 #### 2.3.2 CHP (Combined Heat and Power)
 
 ```json
@@ -356,12 +392,22 @@ Both fields are optional and only recommended for investment planning with horiz
   "properties": {
     "price": [30.0, 28.0, 26.0, ...],      // EUR/MWh, 96 or 24 values
     "max_import": 8.0,                      // Maximum import capacity (MW)
-    "max_import_unit_cost": 144.0          // Optional: reserved capacity cost (EUR/MW/year)
+
+    // Optional: per-period capacity limit and charge (section 2.3.11)
+    "capacity_reservation": {
+      "periods": "calendar_month",
+      "tariffs": [
+        {"name": "T1", "reserved_price": 86000.0, "peak_price": 30000.0},
+        {"name": "T2", "reserved_price": 65000.0, "peak_price": 95000.0}
+      ],
+      "reserved": 5.0,                      // Contracted capacity (MW); null = optimizer sizes it
+      "timezone": "Europe/Prague"
+    }
   }
 }
 ```
 
-**Note:** Electricity import devices represent the grid connection for buying electricity. The `price` array represents day-ahead spot prices. The optional `max_import_unit_cost` enables optimizing the reserved grid capacity (e.g., distribution fees).
+**Note:** Electricity import devices represent the grid connection for buying electricity. The `price` array represents day-ahead spot prices. The optional `capacity_reservation` models grid capacity tariffs (e.g. the Czech VVN/VN distribution tariff structure effective 2027, with automatic monthly assignment of the cheaper of two tariffs).
 
 #### 2.3.8 Electricity Export (Market Interface)
 
@@ -373,7 +419,7 @@ Both fields are optional and only recommended for investment planning with horiz
   "properties": {
     "price": [30.0, 28.0, 26.0, ...],      // EUR/MWh, 96 or 24 values
     "max_export": 5.0,                      // Maximum export capacity (MW)
-    "max_export_unit_cost": 50.0           // Optional: grid export capacity cost (EUR/MW/year)
+    "capacity_reservation": null            // Optional: same structure as on electricity_import
   }
 }
 ```
@@ -389,13 +435,12 @@ Both fields are optional and only recommended for investment planning with horiz
 
   "properties": {
     "price": [25.0, 25.0, 25.0, ...],      // EUR/MWh, 96 or 24 values
-    "max_import": 10.0,                     // Maximum import capacity (MW)
-    "max_import_unit_cost": 100.0          // Optional: reserved capacity cost (EUR/MW/year)
+    "max_import": 10.0                      // Maximum import capacity (MW)
   }
 }
 ```
 
-**Note:** Gas import devices represent the gas supply connection. Gas is typically only imported (consumed), not exported.
+**Note:** Gas import devices represent the gas supply connection. Gas is typically only imported (consumed), not exported. Capacity reservations are not supported on gas import.
 
 #### 2.3.10 Heat Export (Market Interface)
 
@@ -406,13 +451,42 @@ Both fields are optional and only recommended for investment planning with horiz
 
   "properties": {
     "price": [40.0, 40.0, 40.0, ...],      // EUR/MWh, 96 or 24 values
-    "max_export": 3.0,                      // Maximum export capacity (MW)
-    "max_export_unit_cost": 75.0           // Optional: district heating connection cost (EUR/MW/year)
+    "max_export": 3.0                       // Maximum export capacity (MW)
   }
 }
 ```
 
-**Note:** Heat export devices represent connections to district heating networks where excess heat can be sold.
+**Note:** Heat export devices represent connections to district heating networks where excess heat can be sold. Capacity reservations are not supported on heat export.
+
+#### 2.3.11 Capacity Reservations
+
+A `CapacityReservation` object declares a reserved-capacity limit and charge on a device flow. It appears as `capacity_reservation` on electricity market devices and as `power_sizing` / `capacity_sizing` on batteries.
+
+```json
+{
+  "periods": "calendar_month",   // "calendar_month" | "calendar_year" | "horizon"
+  "tariffs": [                   // Price menu; [] declares an unpriced pure limit
+    {
+      "name": "T1",              // Tariff label, reported back in results
+      "reserved_price": 86000.0, // Price per MW of reserved capacity R, per billing period
+      "peak_price": 30000.0,     // Price per MW of the period's measured peak
+      "fixed_price": 0.0         // Optional fixed charge per period when this tariff applies
+    }
+  ],
+  "reserved": 5.0,               // Contracted capacity; null lets the optimizer size R
+  "min_reserved": 0.0,           // Lower bound for an optimized R
+  "max_reserved": null,          // Upper bound for R; null derives from the device's maximum flow
+  "timezone": "Europe/Prague"    // Optional IANA billing timezone
+}
+```
+
+Semantics:
+
+- The watched flow can never exceed the reserved capacity `R`.
+- Per billing period, the charge is `fixed_price + reserved_price * R + peak_price * peak`; with several tariffs the cheapest one applies automatically each period.
+- Every billing period intersecting the optimization horizon is billed in full (no proration at the horizon edges) -- mind short horizons with `calendar_month` periods.
+- Optimizing `R` (`reserved: null`) requires a non-empty tariff menu in which every tariff carries a positive `reserved_price`; an empty `tariffs` list is valid only together with a fixed `reserved` value (unpriced hard limit).
+- Validation errors return HTTP 400 with the device name; operational clients receive HTTP 403 for any reservation property.
 
 ### 2.4 Site Definition
 
@@ -666,6 +740,29 @@ Device schedules are organized by site. When multiple sites are optimized togeth
           "ancillary_reservations": {
             "mfrr_plus": [0, 0, 1.5, 1.5, ...]     // MW, 96 or 24 values
           }
+        },
+        "ElectricityImport": {
+          "flows": {
+            "electricity": [0.0, 3.5, 2.0, ...]
+          },
+          // Present when the device carries a capacity reservation or sizing
+          "capacity_reservations": [
+            {
+              "kind": "capacity_reservation",      // "power_sizing" | "capacity_sizing" | "capacity_reservation"
+              "material": "electricity",
+              "reserved": 5.0,                     // Contracted or optimizer-sized capacity (MW; MWh for capacity_sizing)
+              "total_payment": 6672000.0,          // Sum of all period payments (EUR; 12 monthly periods, one shown)
+              "periods": [
+                {
+                  "start": "2027-01-01T00:00:00+01:00",  // ISO 8601, billing timezone
+                  "end": "2027-02-01T00:00:00+01:00",
+                  "peak": 4.2,                     // Measured peak in the period (MW)
+                  "tariff": "T1",                  // Selected tariff (null for unpriced limits)
+                  "payment": 556000.0              // 86000*5.0 + 30000*4.2 (T1 reserved + peak charge)
+                }
+              ]
+            }
+          ]
         }
         // ... all devices for this site
       },
@@ -808,7 +905,11 @@ Create operational schedule with locked ancillary reservations.
 | `devices[].ancillary_services` | Allowed | **Forbidden** (must be null/omitted) |
 | `devices[].schedule` | Allowed | Allowed |
 | `locked_reservations` | Allowed | **Forbidden** (must be null/omitted) |
+| `devices[].properties.capacity_reservation` / `power_sizing` / `capacity_sizing` | **Forbidden** (403) | Allowed (see 2.3.11) |
+| `investment_parameters` | Accepted (adds `investment_metrics` to the result) | Recommended (`discount_rate`, `project_lifetime_years`) |
 | `optimization_config.time_limit_seconds` | ≤ 300 | ≤ 900 |
+
+**Investment parameters:** `investment_parameters` carries the global financial inputs only: `discount_rate` (0-0.5) and `project_lifetime_years` (1-50), both required when the object is present. When provided, the response includes `investment_metrics` with `annual_revenue_by_year` / `annual_costs_by_year`; the annual costs include all capacity-reservation charges (attributed to the year containing each billing period's start). NPV/IRR are computed client-side.
 
 **Timeout Enforcement:**
 The server enforces `time_limit_seconds` via Celery task timeout. If a job exceeds its specified timeout:
@@ -914,6 +1015,11 @@ For Use Case 2:
     },
     "summary": {
       /* Optimization summary */
+    },
+    "investment_metrics": {
+      /* Present when the request carried investment_parameters (see 3.2):
+         annual_revenue_by_year, annual_costs_by_year, total_revenue_10y,
+         total_costs_10y; npv/irr are computed client-side */
     }
   }
 }
