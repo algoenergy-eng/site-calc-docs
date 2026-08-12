@@ -46,7 +46,7 @@ The API supports two client types with different capabilities based on their use
 | **Endpoints** | `/optimal-bidding`, `/device-planning` | `/device-planning` only* |
 | **ANS Optimization** | ✅ Yes | ❌ No |
 | **Binary Variables** | ✅ Yes (CHP on/off) | ⚠️ Continuous (relaxed) |
-| **Timeout** | 300 seconds (5 min) | 900 seconds (15 min) |
+| **Timeout** | 300 seconds (5 min) | 3600 seconds (60 min) |
 | **Use Case** | Day-ahead bidding, short-term dispatch | Capacity planning, investment ROI |
 
 *Investment clients receive `403 Forbidden` when attempting to access `/optimal-bidding` endpoint.
@@ -206,7 +206,10 @@ Investment clients will receive a validation error if this field is present:
 
     // Optional: SOC anchoring for long-horizon optimization
     "soc_anchor_interval_hours": 4320,  // Force SOC to target every N hours (e.g., 4320 = 6 months)
-    "soc_anchor_target": 0.5            // Target SOC at anchor points (0-1), defaults to initial_soc
+    "soc_anchor_target": 0.5,           // Target SOC at anchor points (0-1), defaults to initial_soc
+
+    // Optional: yearly capacity degradation (investment clients; see below)
+    "degradation_yearly": [5, 3, 2]     // Percent lost per model year, one entry per year
   },
 
   "schedule": {
@@ -235,6 +238,14 @@ For multi-year optimization horizons, SOC anchors help guide the solver by forci
 - `soc_anchor_target`: Target SOC value (0-1) at each anchor point. Defaults to `initial_soc` if not specified.
 
 Both fields are optional and only recommended for investment planning with horizons exceeding 2 years.
+
+**Yearly Degradation (Investment Clients):**
+
+`degradation_yearly` models battery aging as a yearly capacity-loss curve in percent, one entry per model year: `[5, 3, 2]` = 5% in year 1, 3% in year 2, 2% in year 3. The curve must cover every model year the horizon spans (model years are fixed 8760-hour blocks; a partial final year counts). A longer curve is allowed and the extra entries are ignored, so a full-lifetime curve can serve shorter runs; a shorter curve is rejected with a validation error naming the required count.
+
+The server expands the curve into a stepwise per-interval ceiling on the usable stored energy: `prod(1 - d/100)` times the energy the battery actually has -- the fixed `reserved` energy when `capacity_sizing` is present, otherwise `capacity`. Each year's loss applies from the START of the year it occurs (conservative: year 1 already runs at 95% in the example; prepend `0` for an undegraded first year). Power ratings are unaffected.
+
+Constraints: `initial_soc` must not exceed the year-1 factor (an omitted `initial_soc` adapts to `min(0.5, year-1 factor)` automatically; an explicit conflict is rejected). Not combinable with SOC anchor points or an optimizer-sized `capacity_sizing` (a fixed `reserved` capacity composes fine).
 
 **Capacity Sizing (Investment Clients):**
 
@@ -750,6 +761,9 @@ Device schedules are organized by site. When multiple sites are optimized togeth
             {
               "kind": "capacity_reservation",      // "power_sizing" | "capacity_sizing" | "capacity_reservation"
               "material": "electricity",
+              "meter": "electricity_output_flow",  // Metered quantity: port flow name for market devices,
+                                                   // "electricity_power" / "electricity_capacity" for a
+                                                   // battery's power / energy sizing (disambiguates the two)
               "reserved": 5.0,                     // Contracted or optimizer-sized capacity (MW; MWh for capacity_sizing)
               "total_payment": 6672000.0,          // Sum of all period payments (EUR; 12 monthly periods, one shown)
               "periods": [
@@ -907,7 +921,8 @@ Create operational schedule with locked ancillary reservations.
 | `locked_reservations` | Allowed | **Forbidden** (must be null/omitted) |
 | `devices[].properties.capacity_reservation` / `power_sizing` / `capacity_sizing` | **Forbidden** (403) | Allowed (see 2.3.11) |
 | `investment_parameters` | Accepted (adds `investment_metrics` to the result) | Recommended (`discount_rate`, `project_lifetime_years`) |
-| `optimization_config.time_limit_seconds` | ≤ 300 | ≤ 900 |
+| `optimization_config.time_limit_seconds` | ≤ 300 | ≤ 3600 |
+| `optimization_config.mip_gap` | Accepted (0-0.1, default 0.01) | Accepted (0-0.1, default 0.01) |
 
 **Investment parameters:** `investment_parameters` carries the global financial inputs only: `discount_rate` (0-0.5) and `project_lifetime_years` (1-50), both required when the object is present. When provided, the response includes `investment_metrics` with `annual_revenue_by_year` / `annual_costs_by_year`; the annual costs include all capacity-reservation charges (attributed to the year containing each billing period's start). NPV/IRR are computed client-side.
 
@@ -944,7 +959,9 @@ Requests with `time_limit_seconds` exceeding the client type maximum will receiv
   },
   "optimization_config": {
     "objective": "maximize_da_revenue",
-    "time_limit_seconds": 300
+    "time_limit_seconds": 300,             // <= 300 operational, <= 3600 investment
+    "mip_gap": 0.01                        // Relative MIP optimality gap (0-0.1, default 0.01);
+                                           // 0 = prove full optimality unless the time limit expires first
   }
 }
 ```
