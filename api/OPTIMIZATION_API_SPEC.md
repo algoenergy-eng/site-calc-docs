@@ -430,12 +430,35 @@ Battery properties optionally accept two sizing declarations that turn fixed rat
   "properties": {
     "price": [30.0, 28.0, 26.0, ...],      // EUR/MWh, 96 or 24 values
     "max_export": 5.0,                      // Maximum export capacity (MW)
-    "capacity_reservation": null            // Optional: same structure as on electricity_import
+    "capacity_reservation": null,           // Optional: same structure as on electricity_import
+    "exclusive_with": "ElectricityImport"   // Optional: name of the electricity_import sharing the connection point
   }
 }
 ```
 
 **Note:** Electricity export devices represent the grid connection for selling electricity back to the grid.
+
+**`exclusive_with` (net-metered connection, "import with overflow").** Names the `electricity_import` device in the same site that shares this export's physical connection point. Declares that the two legs never flow in the same interval -- the meter is either importing or exporting. Without it, whenever the export price is above the import price the optimizer imports and exports simultaneously (sells the site's generation at the export price and buys the site's load at the import price), which a real net-metered connection cannot do and which overstates revenue by `min(generation, load) * (export_price - import_price)` per such interval. A cap on the export volume does not fix this; the switch does.
+
+Semantics and rules:
+
+- Enforced with one binary decision per interval where `export.price[t] > import.price[t]` strictly. Intervals without a price gap need no constraint (simultaneous flow loses money there and is never chosen), so a pair whose prices never cross stays a pure LP. At intervals with exactly equal prices the reported gross import and export may contain an offsetting pair; the net flow and the objective are unaffected.
+- Accepted only on `electricity_export`; the target must be an `electricity_import` in the same site; at most one export may pair with a given import.
+- Both devices must carry an explicit rating (`max_export` on the export, `max_import` on the import) equal to the real connection capacity. The ratings bound the switch, so a placeholder value weakens the model.
+- Validation errors return HTTP 400 naming the offending device.
+- Minimal example: PV 1.0 MW, load 0.6 MW, import 90 EUR/MWh, export 120 EUR/MWh in one hour. Without the switch the optimizer reports 66 EUR (export 1.0 MWh, import 0.6 MWh); with it, 48 EUR (net export 0.4 MWh), which is what the meter pays.
+
+```json
+{
+  "name": "GridExport",
+  "type": "electricity_export",
+  "properties": {
+    "price": [120.0, 95.0, ...],
+    "max_export": 2.0,
+    "exclusive_with": "GridImport"
+  }
+}
+```
 
 #### 2.3.9 Gas Import (Market Interface)
 

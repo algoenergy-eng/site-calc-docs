@@ -264,6 +264,7 @@ Or manually ensure both files have the same version.
 
 | Version | Date | Changes |
 |---------|------|---------|
+| 1.5.0 | 2026-09-02 | Net-metered import/export direction switch: `exclusive_with` on `electricity_export` (one binary per interval where the export price is strictly above the import price; a pair whose prices never cross stays a pure LP), investment-client sugar device `electricity_import_with_overflow` |
 | 1.4.0 | 2026-08-11 | mip_gap applied end to end (default 0.01; previously advertised but silently dropped -- jobs ran at the HiGHS built-in 1e-4), solver timeout cap 900s -> 3600s with configurable INVESTMENT_MAX_TIME_LIMIT and per-job Celery headroom, battery degradation_yearly curve (per-model-year capacity loss via max_soc envelope), capacity_sizing full reservation form (single-tariff restriction lifted), meter label on capacity_reservations results, MCP client-side NPV/IRR in get_job_result |
 | 1.3.0 | 2026-08-04 | Capacity reservations (grid capacity tariffs incl. CZ monthly T1/T2), battery power and energy investment sizing, cz_distribution_import device, per-device investment costs, slim InvestmentParameters; removed market unit-cost fields (max_import_unit_cost/max_export_unit_cost); capacity reservations unsupported on gas_import/heat_export; annual_costs_by_year now includes capacity-reservation charges |
 | 1.2.9 | - | Profile-based device types, Photovoltaic split into steerable/nonsteerable (investment client; not published, superseded by 1.3.0) |
