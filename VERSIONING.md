@@ -80,17 +80,22 @@ The server exposes version information:
 ```json
 {
   "status": "healthy",
-  "version": "1.0.0",
-  "api_version": "1.0",
+  "version": "1.5.4",
+  "api_version": "1.5",
+  "features": ["planning_timezone"],
   "environment": "production",
-  "timestamp": "2025-01-31T12:00:00Z"
+  "timestamp": "2026-11-30T12:00:00"
 }
 ```
 
 **Response Headers:**
 ```
-X-API-Version: 1.0
+X-API-Version: 1.5
 ```
+
+### Capability Features (API 1.5+)
+
+A matching MAJOR.MINOR does not prove that a server implements every request option of that minor line: within 1.5, server builds that report the same `version` differ (see the 1.5.2 row below). Since server 1.5.3 the health response therefore also lists `features`. `planning_timezone` means the server honours `timespan.timezone` and returns result `timespan` metadata (API spec section 2.1.1). Investment client 1.5.5 refuses to submit planning jobs to a server whose health response lacks that feature; it checks once per client instance, so create a new client after a server upgrade.
 
 ---
 
@@ -253,10 +258,10 @@ Or manually ensure both files have the same version.
 
 | Package | Version | Tag | Registry |
 |---------|---------|-----|----------|
-| Core Library | 1.3.0 | - | private |
-| Server | 1.3.0 | - | - |
-| Investment Client | 1.3.0 | 1.3.0 | PyPI |
-| Operational Client | 0.3.1 | - | PyPI (own versioning line, decoupled from the minor lock) |
+| Core Library | 1.5.x | - | private (not published; versioned with the server line) |
+| Server | 1.5.4 | - | - |
+| Investment Client | 1.5.5 | v1.5.5 | PyPI |
+| Operational Client | 0.6.0 | - | own versioning line, decoupled from the minor lock (latest PyPI release: 0.1.0) |
 
 ---
 
@@ -264,6 +269,12 @@ Or manually ensure both files have the same version.
 
 | Version | Date | Changes |
 |---------|------|---------|
+| 1.5.5 | 2026-09-12 | Investment client only: sends the explicit IANA planning timezone and reads result `timespan` metadata; requires a server advertising the `planning_timezone` health feature (server 1.5.3+, deploy it first); DST-correct time spans and `for_fixed_years` / `for_calendar_years` helpers (`for_years` deprecated); decomposed, auto and default strategies send `abs_gap` 100 EUR when it is omitted and reject values below 1 EUR; stored failure codes and messages surfaced through polling |
+| 1.5.4 | 2026-09-11 (client), 2026-09-15 (server) | Server: `exclusive_with` pairs supported under `strategy: "decomposed"` -- every returned schedule respects the direction rule, and a solve that cannot close the gap finishes with `termination_reason: "integer_recourse_stalled"`, `solver_status: "Feasible"`, `is_optimal: false` (or fails with `OPTIMIZATION_FAILED` if it has no complete schedule yet); no request change. Investment client: `strategy`, `abs_gap` and `soc_boundary_policy` controls, storage `initial_soc_basis` / `soc_anchor_indices`, objective bounds and strategy diagnostics in results; Python leaves `mip_gap` unset unless given (the MCP tool keeps 0.01) |
+| 1.5.3 | 2026-09-08 (client), 2026-09-12 (server) | Server: optional `timespan.timezone` (IANA planning calendar for monthly SOC boundaries, decomposition and default reservation billing; omission deprecated and kept as legacy UTC), result `timespan` metadata (`timezone`, `timezone_source`, `timezone_rules_sha256`), `planning_timezone` in `GET /health` features, stricter timespan validation (aware, positive, whole-interval spans; offsets must match the named zone; incompatible reservation billing timezones rejected), `error_code` / `error_message` returned by job polling. Investment client: `Summary.is_optimal` / `termination_reason` / `optimality_gap` |
+| 1.5.2 | 2026-09-08, 2026-09-11 (server) | Server, 2026-09-08: real solver status in the summary (`Feasible` instead of `Optimal` for time-limit stops) plus `is_optimal`, `termination_reason`, `optimality_gap`. Server, 2026-09-11 release (same version number; earlier 1.5.2 builds lack these): hosted service becomes investment-only (operational keys and `/optimal-bidding` retired) with a first-in-first-out job queue and checkpoint recovery on hard timeouts; `optimization_config.strategy` (`auto` default, `monolithic`, `decomposed`), `abs_gap` (1000 EUR when no tolerance is given), `soc_boundary_policy` (`monthly_fixed` default, `preserve`), no implicit `mip_gap` default; objective bounds, requested/used strategy, fallback reason and elapsed time in the summary; storage `initial_soc_basis`, `soc_anchor_indices`, `soc_anchor_target` default 0.5. Investment client: `mip_gap` accepts any value >= 0 |
+| 1.5.1 | 2026-09-02 (client), 2026-09-08 (server) | Server: `optimization_config.mip_gap` accepts any finite value >= 0 (previously 0-0.1). Investment client: import-with-overflow example, `exclusive_with` may target only an `electricity_import` or `cz_distribution_import`, stricter MCP input checks |
+| 1.5.0 | 2026-09-02 | Net-metered import/export direction switch: `exclusive_with` on `electricity_export` (the paired import and export never flow in the same interval; a pair whose export price never exceeds its import price adds no solve cost), investment-client sugar device `electricity_import_with_overflow` |
 | 1.4.0 | 2026-08-11 | mip_gap applied end to end (default 0.01; previously advertised but silently dropped -- jobs ran at the HiGHS built-in 1e-4), solver timeout cap 900s -> 3600s with configurable INVESTMENT_MAX_TIME_LIMIT and per-job Celery headroom, battery degradation_yearly curve (per-model-year capacity loss via max_soc envelope), capacity_sizing full reservation form (single-tariff restriction lifted), meter label on capacity_reservations results, MCP client-side NPV/IRR in get_job_result |
 | 1.3.0 | 2026-08-04 | Capacity reservations (grid capacity tariffs incl. CZ monthly T1/T2), battery power and energy investment sizing, cz_distribution_import device, per-device investment costs, slim InvestmentParameters; removed market unit-cost fields (max_import_unit_cost/max_export_unit_cost); capacity reservations unsupported on gas_import/heat_export; annual_costs_by_year now includes capacity-reservation charges |
 | 1.2.9 | - | Profile-based device types, Photovoltaic split into steerable/nonsteerable (investment client; not published, superseded by 1.3.0) |
