@@ -1,8 +1,18 @@
 # Day-Ahead Optimization API Specification
 
-**Version:** 1.0
-**Last Updated:** 2025-11-05
+**Version:** 1.5 (API 1.5; hosted server 1.5.4, investment client 1.5.5)
+**Last Updated:** 2026-11-30
 **Status:** Draft
+
+> **Hosted service scope (since the 2026-09-11 release of server 1.5.2).** The hosted optimization service is
+> investment-only. It accepts only investment API keys (`inv_*`; any other key format is rejected
+> with HTTP 401) and serves `POST /api/v1/jobs/device-planning` plus the job status, result and
+> cancel endpoints (sections 3.2-3.5) and `GET /health`. The operational contract in this document
+> -- `POST /api/v1/jobs/optimal-bidding`, ancillary services, locked reservations, market forecasts,
+> opportunity costs and 15-minute resolution -- is kept for reference only and is not served by the
+> hosted service; a device-planning request that carries a non-null value for any of those fields is
+> rejected. Some inputs are accepted but not applied by the hosted service (see the note in 2.2.1).
+> Python users should start from the investment client documentation (`site-calc-investment`).
 
 ## 1. Overview
 
@@ -27,9 +37,9 @@ This API provides optimization services for energy site management, focusing on:
 - **Investment clients**: Up to 100,000 intervals (~11 years at 1-hour resolution)
 - Multi-step bid curves with optimal price-quantity discretizationn
 - Device-specific ancillary service capabilities (operational clients only)
-- Flexible constraint modeling (can_run, must_run, power ranges)
+- Flexible constraint modeling (can_run, must_run, power ranges) -- not applied by the hosted service, see 2.2.1
 - Expected profit maximization
-- **Multi-site optimization**: Multiple sites can be optimized together in a single request
+- **Multi-site optimization**: Multiple sites can be optimized together in a single request (the hosted service merges them into one site, see 2.7)
 
 ### 1.4 Authentication
 
@@ -45,11 +55,11 @@ The API supports two client types with different capabilities based on their use
 | **Resolution** | 15-min or 1-hour | 1-hour only |
 | **Endpoints** | `/optimal-bidding`, `/device-planning` | `/device-planning` only* |
 | **ANS Optimization** | ✅ Yes | ❌ No |
-| **Binary Variables** | ✅ Yes (CHP on/off) | ⚠️ Continuous (relaxed) |
+| **Binary Variables** | ✅ Yes (CHP on/off) | ✅ Honoured as sent (not relaxed automatically; see section 1.5.2) |
 | **Timeout** | 300 seconds (5 min) | 3600 seconds (60 min) |
 | **Use Case** | Day-ahead bidding, short-term dispatch | Capacity planning, investment ROI |
 
-*Investment clients receive `403 Forbidden` when attempting to access `/optimal-bidding` endpoint.
+*The hosted service serves investment clients only and has no `/optimal-bidding` endpoint (see the scope note at the top). The operational column is reference material.
 
 #### 1.5.1 Authentication and Client Identification
 
@@ -75,7 +85,7 @@ Authorization: Bearer op_1234567890abcdef
 - Only 1-hour resolution supported
 - Maximum 100,000 intervals per optimization
 - Access to `/device-planning` endpoint only
-- Binary variables automatically relaxed to continuous
+- On/off decisions are not relaxed automatically. A CHP with `is_binary: true` (the default when the property is omitted from the JSON) runs on/off, and an `exclusive_with` pair (2.3.8) always enforces its import-or-export rule. Send `is_binary: false` for a modulating CHP; the Python investment client sends `false` unless told otherwise.
 
 ## 2. Core Data Models
 
@@ -93,9 +103,37 @@ All time-varying data uses explicit period boundaries:
 ```
 
 **Notes:**
-- Timestamps use ISO 8601 format with timezone (must be Europe/Prague)
+- Timestamps use ISO 8601 format with an explicit UTC offset (`Z`, `+00:00`, `+01:00`, ...). Naive timestamps are rejected. The offset identifies the instant only; it never selects a calendar. Local calendars come from `timespan.timezone` (2.1.1).
 - `resolution` is for check (derived from start/end and array length)
 - Array length determines actual resolution
+
+#### 2.1.1 Planning Timezone (`timespan.timezone`, server 1.5.3+)
+
+The request `timespan` carries the horizon and the IANA timezone whose local calendar the optimization uses:
+
+```json
+{
+  "timespan": {
+    "period_start": "2027-01-01T00:00:00+01:00",  // Inclusive; aware ISO 8601
+    "period_end": "2028-01-01T00:00:00+01:00",    // Exclusive; aware ISO 8601
+    "resolution": "1h",                           // "1h" ("1hour" is accepted as an alias)
+    "timezone": "Europe/Prague"                   // IANA name of the planning calendar
+  }
+}
+```
+
+Rules:
+
+- `timezone` must be a valid IANA name (for example `Europe/Prague`, `Europe/Berlin`, `UTC`). An invalid name is rejected at submission.
+- With `timezone` set, an endpoint in UTC (`Z` or `+00:00`) is always accepted. Any other offset must be the offset the zone actually uses at that instant; otherwise the request is rejected. This also rejects local times that do not exist (the hour skipped when clocks go forward).
+- The horizon must be positive, a whole number of hourly intervals, and at most 100,000 intervals. Every per-interval array (prices, profiles, schedules) has one value per elapsed hour, so a local day containing a clock change has 23 or 25 values.
+- The planning timezone sets the calendar-month boundaries of the default `monthly_fixed` SOC policy and of `decomposed` solves (3.2.1), and the `calendar_month` / `calendar_year` billing periods of capacity reservations (2.3.11) that do not set their own `timezone`. It does not change the fixed 8760-hour model years used by `degradation_yearly` and by the annual buckets of `investment_metrics`; both count from `period_start`.
+- With `timezone` set, a capacity reservation may set its own `timezone` only if that zone produces the same `calendar_month` / `calendar_year` boundaries as the planning timezone over the requested horizon (for example `Europe/Berlin` with `Europe/Prague`). An incompatible reservation timezone is rejected at submission with HTTP 400; no calendar is changed silently. Requests without `timezone` skip this check.
+- **Omitting `timezone` (or sending `null`) is deprecated.** The request is still accepted, but SOC and decomposition calendars use UTC (the pre-1.5.3 behaviour), the submission response `message` carries a deprecation notice, and the result reports `timezone_source: "legacy_utc"`. Endpoints must still be aware, positive and aligned. Servers older than 1.5.3 ignore the field entirely and use UTC month boundaries for SOC and decomposition.
+- **Capability check.** A server that implements this contract lists `planning_timezone` in the `features` array of `GET /health` (3.6). The Python investment client 1.5.5 refuses to submit a job unless that feature is present. Check the feature, not the version number.
+- The server records the timezone rules it validated the request with. If those rules change before the job executes (for example a retry after a server upgrade), the job fails with `TRANSLATION_ERROR` instead of reinterpreting the calendar; submit the request again.
+
+Results echo the planning calendar in a top-level `timespan` object (2.7). Results stored by servers older than 1.5.3 have no `timespan` object.
 
 ### 2.2 Device Schema (Nested Structure)
 
@@ -142,6 +180,8 @@ The `schedule` object defines when and how a flexible device can operate:
 - `can_run` and `must_run` must be consistent for all periods (i.e., must_run=1 implies can_run=1)
 - If `must_run=1` for a period, device must operate within `[min_power, max_power]` range
 - If both `can_run` and `must_run` are null, device is fully flexible
+
+> **Hosted service: schedule constraints are not applied.** The hosted investment service accepts a `schedule` object and checks the lengths of its arrays (HTTP 400 on a mismatch), but it does not apply `can_run`, `must_run`, `min_power`, `max_power` or the run-hour and start limits to the optimization. A plan may therefore violate them without any error. The same holds for the site-level `constraints` object, the CHP `min_power` property and `optimization_config.objective`. Model availability with the device ratings and profiles instead.
 
 #### 2.2.2 Ancillary Services
 
@@ -203,10 +243,12 @@ Investment clients will receive a validation error if this field is present:
     "max_power": 5.0,          // Power rating (MW) for charge/discharge
     "efficiency": 0.90,        // Round-trip efficiency (0-1)
     "initial_soc": 0.5,        // Initial state of charge (0-1)
+    "initial_soc_basis": "default",     // Optional (1.5): "default" | "built_capacity" (see Opening Stock)
 
-    // Optional: SOC anchoring for long-horizon optimization
+    // Optional: SOC anchoring for long-horizon optimization (pass indices OR a cadence, not both)
     "soc_anchor_interval_hours": 4320,  // Force SOC to target every N hours (e.g., 4320 = 6 months)
-    "soc_anchor_target": 0.5,           // Target SOC at anchor points (0-1), defaults to initial_soc
+    // "soc_anchor_indices": [744, 1416], // Optional (1.5) alternative to the cadence: explicit state indices in 1..T
+    "soc_anchor_target": 0.5,           // Target SOC at anchor points (0-1 of installed capacity), default 0.5
 
     // Optional: yearly capacity degradation (investment clients; see below)
     "degradation_yearly": [5, 3, 2]     // Percent lost per model year, one entry per year
@@ -230,14 +272,21 @@ Investment clients will receive a validation error if this field is present:
 }
 ```
 
+**Hosted service:** omit `ancillary_services` (operational only; a non-null value is rejected with HTTP 422) and see 2.2.1 for `schedule`. Battery properties left out of the JSON take server defaults (for example `capacity` 10 MWh, `max_power` 5 MW, `efficiency` 0.9); misspelled property names are ignored without an error, so state every rating explicitly.
+
 **SOC Anchoring (Investment Clients):**
 
-For multi-year optimization horizons, SOC anchors help guide the solver by forcing the battery to return to a target state of charge at regular intervals. This improves solve times for very long horizons (4+ years) without affecting solution quality.
+SOC anchors force the stored energy to an exact target at chosen points of the horizon. They are model constraints: they can shorten solve times on long horizons, and they can also change the optimum, because the battery may not carry energy across an anchor.
 
 - `soc_anchor_interval_hours`: Interval in hours between anchor points (e.g., 4320 = 6 months, 8760 = 1 year)
-- `soc_anchor_target`: Target SOC value (0-1) at each anchor point. Defaults to `initial_soc` if not specified.
+- `soc_anchor_indices` (1.5): explicit anchor points as a strictly increasing array of integer state indices in `1..T` for a horizon of `T` intervals. Index `k` is the state after interval `k`; include `T` to anchor the terminal state. Cannot be combined with `soc_anchor_interval_hours`.
+- `soc_anchor_target`: target at each anchor point as a fraction in [0, 1] of the installed energy capacity (the optimizer-built capacity when `capacity_sizing` sizes it). Defaults to 0.5 (since 1.5; the 1.4 documentation said it defaulted to `initial_soc`).
 
-Both fields are optional and only recommended for investment planning with horizons exceeding 2 years.
+All anchor fields are optional. They apply to `battery` and `heat_accumulator` devices.
+
+**SOC Boundary Policy (1.5):** independently of these fields, the request-level `optimization_config.soc_boundary_policy` (3.2.1) defaults to `monthly_fixed`, which adds anchors at every calendar-month end of the planning timezone and at the end of the horizon, with the stored energy fixed at 0.5 of installed capacity. Under `monthly_fixed` a storage device's `soc_anchor_target` must be 0.5 (the default); a job with any other target fails with `TRANSLATION_ERROR`. Send `soc_boundary_policy: "preserve"` to keep only the anchors you specify, for example to use another target or to let the battery carry energy across month ends.
+
+**Opening Stock (1.5):** `initial_soc` is the stored energy at the start of the horizon as a fraction of the energy capacity. It defaults to 0.5 for a fixed capacity and to 0 for an optimizer-sized capacity (`capacity_sizing` without a fixed `reserved`). A positive `initial_soc` with an optimizer-sized capacity is rejected unless the request sets `initial_soc_basis: "built_capacity"`, which makes `initial_soc` a fraction of the capacity the optimizer builds (not of the sizing ceiling). Setting the basis alone does not change the default `initial_soc` of 0. `initial_soc_basis` is also accepted on heat accumulators.
 
 **Yearly Degradation (Investment Clients):**
 
@@ -245,7 +294,7 @@ Both fields are optional and only recommended for investment planning with horiz
 
 The server expands the curve into a stepwise per-interval ceiling on the usable stored energy: `prod(1 - d/100)` times the energy the battery actually has -- the fixed `reserved` energy when `capacity_sizing` is present, otherwise `capacity`. Each year's loss applies from the START of the year it occurs (conservative: year 1 already runs at 95% in the example; prepend `0` for an undegraded first year). Power ratings are unaffected.
 
-Constraints: `initial_soc` must not exceed the year-1 factor (an omitted `initial_soc` adapts to `min(0.5, year-1 factor)` automatically; an explicit conflict is rejected). Not combinable with SOC anchor points or an optimizer-sized `capacity_sizing` (a fixed `reserved` capacity composes fine).
+Constraints: `initial_soc` must not exceed the year-1 factor (an omitted `initial_soc` adapts to `min(0.5, year-1 factor)` automatically; an explicit conflict is rejected). Not combinable with an optimizer-sized `capacity_sizing` (a fixed `reserved` capacity composes fine). Since 1.5, SOC anchors may be combined with a degradation curve, but anchor targets -- including the 0.5 month-end anchors of the default `monthly_fixed` policy -- are fractions of the undegraded installed capacity and must stay at or below the degraded ceiling, otherwise the model is infeasible. With a curve that falls below 50% of capacity, use `soc_boundary_policy: "preserve"`. A curve that is too short or out of range, an `initial_soc` above the year-1 factor, or a curve combined with an optimizer-sized `capacity_sizing` makes the job fail with `TRANSLATION_ERROR` (it is not rejected at submission).
 
 **Capacity Sizing (Investment Clients):**
 
@@ -280,7 +329,7 @@ Battery properties optionally accept two sizing declarations that turn fixed rat
 ```
 
 - `power_sizing`: the sized installed power caps both charge and discharge. With `periods: "horizon"` the tariff menu acts as one-shot investment cost tiers (EUR/MW); the cheapest tier applies.
-- `capacity_sizing`: sizes the energy capacity with the same tariff semantics (EUR/MWh). An optimizer-sized capacity must start empty: `initial_soc` defaults to 0 for sizing runs and must not be set above 0 unless `reserved` fixes the capacity; SOC anchor points cannot be combined with `capacity_sizing`.
+- `capacity_sizing`: sizes the energy capacity with the same tariff semantics (EUR/MWh). An optimizer-sized capacity starts empty by default: `initial_soc` defaults to 0 for sizing runs, and a positive `initial_soc` requires either a fixed `reserved` capacity or `initial_soc_basis: "built_capacity"` (see Opening Stock above). Since 1.5, SOC anchors (explicit, cadence, or the default `monthly_fixed` month-end anchors) are supported with an optimizer-sized capacity; their targets are fractions of the capacity actually built.
 - Sizing results are reported per device in `capacity_reservations` (section 2.7).
 
 #### 2.3.2 CHP (Combined Heat and Power)
@@ -295,7 +344,7 @@ Battery properties optionally accept two sizing declarations that turn fixed rat
     "el_output": 3.0,      // Electricity generation at full load (MW)
     "heat_output": 4.0,    // Heat generation at full load (MW)
     "is_binary": true,     // True=on/off only, False=modulating
-    "min_power": 0.5       // (optional) if power modulation is limited to e.g. 50%-100% (0-1)
+    "min_power": 0.5       // (optional) if power modulation is limited to e.g. 50%-100% (0-1); not applied by the hosted service
   },
 
   "schedule": {
@@ -335,6 +384,8 @@ Battery properties optionally accept two sizing declarations that turn fixed rat
   }
 }
 ```
+
+Heat accumulators accept the same optional SOC controls as batteries (`initial_soc_basis`, `soc_anchor_interval_hours`, `soc_anchor_indices`, `soc_anchor_target`) and are subject to the request-level `soc_boundary_policy` (default `monthly_fixed`, see 2.3.1 and 3.2.1).
 
 #### 2.3.4 Photovoltaic
 
@@ -430,12 +481,38 @@ Battery properties optionally accept two sizing declarations that turn fixed rat
   "properties": {
     "price": [30.0, 28.0, 26.0, ...],      // EUR/MWh, 96 or 24 values
     "max_export": 5.0,                      // Maximum export capacity (MW)
-    "capacity_reservation": null            // Optional: same structure as on electricity_import
+    "capacity_reservation": null,           // Optional: same structure as on electricity_import
+    "exclusive_with": "ElectricityImport"   // Optional: name of the electricity_import sharing the connection point
   }
 }
 ```
 
 **Note:** Electricity export devices represent the grid connection for selling electricity back to the grid.
+
+**`exclusive_with` (net-metered connection, "import with overflow").** Names the `electricity_import` device in the same site that shares this export's physical connection point. Declares that the two legs never flow in the same interval -- the meter is either importing or exporting. Without it the two legs are independent: whenever the export price is above the import price the optimizer sells the site's generation at the export price and buys the site's load at the import price in the same interval, which no net-metered connection settles. That overstates revenue by at least `min(generation, load) * (export_price - import_price)` per such interval, and by more when the ratings leave room to pass grid power straight through. A cap on the export volume does not fix this; the pairing does.
+
+Semantics and rules:
+
+- In every interval the pair either imports or exports, never both. The surplus is paid at the export price and the deficit is bought at the import price. At intervals with exactly equal prices the reported gross import and export may contain an offsetting pair; the net flow and the objective are unaffected.
+- A pair whose export price never exceeds its import price adds no solve cost. Solve time grows with the number of intervals where the export price is higher, and with ratings above the real connection capacity.
+- Accepted only on `electricity_export`; the target must be an `electricity_import` in the same site; at most one export may pair with a given import.
+- Both devices must carry an explicit rating (`max_export` on the export, `max_import` on the import) equal to the real connection capacity, not a placeholder.
+- Violations are rejected at submission with HTTP 422 (request validation error) whose message names the offending device.
+- Minimal example: PV 1.0 MW, load 0.6 MW, import 90 EUR/MWh, export 120 EUR/MWh in one hour, both ratings 1.0 MW. Without the pairing the optimizer reports 66 EUR (export 1.0 MWh, import 0.6 MWh), more with larger ratings; with it, 48 EUR (net export 0.4 MWh), which is what the meter pays.
+- Requires server 1.5.0 or newer; older servers ignore the field and treat the two legs as independent.
+- **Under `strategy: "decomposed"` (server 1.5.4+).** A pair whose export price is above its import price in some intervals is supported by decomposed solves (and therefore by `auto` when it selects decomposition). Every returned schedule respects the one-direction rule in every interval. Such a solve may stop before it can certify the requested tolerance. If it already has a complete schedule, the job completes with `termination_reason: "integer_recourse_stalled"`, `solver_status: "Feasible"` and `is_optimal: false` (3.2.1): the schedule is usable, and `objective_lower_bound` / `objective_upper_bound` show how far from optimal it can be. If it stops before any complete schedule exists, the job fails with `error_code: "OPTIMIZATION_FAILED"`; resubmit with `strategy: "monolithic"`. `integer_recourse_stalled` occurs only in decomposed solves. The direction rule is always enforced; there is no request option that relaxes it.
+
+```json
+{
+  "name": "GridExport",
+  "type": "electricity_export",
+  "properties": {
+    "price": [120.0, 95.0, ...],
+    "max_export": 2.0,
+    "exclusive_with": "GridImport"
+  }
+}
+```
 
 #### 2.3.9 Gas Import (Market Interface)
 
@@ -487,7 +564,7 @@ A `CapacityReservation` object declares a reserved-capacity limit and charge on 
   "reserved": 5.0,               // Contracted capacity; null lets the optimizer size R
   "min_reserved": 0.0,           // Lower bound for an optimized R
   "max_reserved": null,          // Upper bound for R; null derives from the device's maximum flow
-  "timezone": "Europe/Prague"    // Optional IANA billing timezone
+  "timezone": "Europe/Prague"    // Optional IANA billing timezone; omit to bill in the planning timezone
 }
 ```
 
@@ -497,7 +574,8 @@ Semantics:
 - Per billing period, the charge is `fixed_price + reserved_price * R + peak_price * peak`; with several tariffs the cheapest one applies automatically each period.
 - Every billing period intersecting the optimization horizon is billed in full (no proration at the horizon edges) -- mind short horizons with `calendar_month` periods.
 - Optimizing `R` (`reserved: null`) requires a non-empty tariff menu in which every tariff carries a positive `reserved_price`; an empty `tariffs` list is valid only together with a fixed `reserved` value (unpriced hard limit).
-- Validation errors return HTTP 400 with the device name; operational clients receive HTTP 403 for any reservation property.
+- Billing calendar (server 1.5.3+): with an explicit `timespan.timezone` (2.1.1), `calendar_month` / `calendar_year` periods follow the planning timezone unless the reservation sets its own `timezone`, which is accepted only when it yields the same period boundaries over the horizon (HTTP 400 otherwise).
+- Validation errors return HTTP 400 with the device name.
 
 ### 2.4 Site Definition
 
@@ -724,7 +802,7 @@ Opportunity costs can be specified in multiple ways:
 
 ### 2.7 Output: Device Schedules
 
-Device schedules are organized by site. When multiple sites are optimized together, each site's devices and grid flows are reported separately under the site_id key.
+Device schedules are organized by site. The original contract reports each site separately under its site_id key, as below; the hosted service merges all submitted sites into one and reports it under the first site_id (see the result notes after the example).
 
 ```json
 {
@@ -735,7 +813,8 @@ Device schedules are organized by site. When multiple sites are optimized togeth
           "flows": {
             "electricity": [2.0, -3.5, 0.0, ...],  // MW (not MWh!), 96 or 24 values (positive=discharge, negative=charge)
           },
-          "soc": [0.5, 0.48, 0.51, ...],           // State of charge (0-1), 96 or 24 values
+          "soc": [5.0, 4.8, 5.1, ...],             // Stored energy (MWh) at the START of each interval, one value
+                                                   // per interval; the end-of-horizon state is not included
           "ancillary_reservations": {
             "afrr_plus": [0, 0, 2.0, 2.0, ...],    // Reserved capacity (MW), 96 or 24 values
             "afrr_minus": [1.5, 1.5, 0, 0, ...]
@@ -782,7 +861,7 @@ Device schedules are organized by site. When multiple sites are optimized togeth
       },
       "grid_flows": {
         "import": [0, 3.5, 2.0, ...],              // MW imported from grid, 96 or 24 values
-        "export": [2.0, 0, 0, ...]                 // MW exported to grid, 96 or 24 values
+        "export": [-2.0, 0, 0, ...]                // MW exported to grid, reported as NEGATIVE values
       }
     },
     "residential_site_1": {
@@ -796,16 +875,49 @@ Device schedules are organized by site. When multiple sites are optimized togeth
   },
 
   "summary": {
-    "total_da_revenue": 12500.50,              // EUR (aggregated across all sites)
-    "total_ancillary_revenue": 3200.00,        // EUR (capacity payments, aggregated)
-    "total_cost": 8500.00,                     // EUR (fuel, grid fees, aggregated)
-    "expected_profit": 7200.50,                // EUR (revenue - cost, aggregated)
-    "solver_status": "optimal",
-    "solve_time_seconds": 2.5,
-    "sites_count": 2                           // Number of sites optimized
+    "expected_profit": 7200.50,                // EUR, objective value of the returned plan
+    "total_da_revenue": null,                  // Present in the hosted response but not filled
+    "total_cost": null,                        // Present in the hosted response but not filled
+    "solver_status": "Optimal",                // "Optimal" | "Feasible" (see below)
+    "solve_time_seconds": 2.5,                 // Solver time
+    "sites_count": 1,                          // Number of optimized sites (see note below)
+
+    // Solve certificate: is_optimal, termination_reason, optimality_gap since server 1.5.2;
+    // the other fields since its 2026-09-11 release. All nullable; absent on older servers
+    "is_optimal": true,                        // Bounds meet an enabled tolerance (3.2.1)
+    "termination_reason": "absolute_gap",      // Actual stop reason (see below)
+    "optimality_gap": 0.0125,                  // Relative gap to the proven bound (fraction; 0.0 = proven optimum)
+    "objective_lower_bound": 7200.50,          // Certified bounds on the optimum of the selected model,
+    "objective_upper_bound": 7290.50,          // in objective units (EUR); null when unknown
+    "absolute_gap": 90.0,                      // upper - lower; null when either bound is unknown
+    "requested_strategy": "auto",              // As requested: "auto" | "monolithic" | "decomposed"
+    "used_strategy": "decomposed",             // What actually ran: "monolithic" | "decomposed"
+    "fallback_reason": null,                   // Why "auto" fell back to "monolithic", if it did
+    "soc_boundary_policy": "monthly_fixed",    // SOC policy of the model the bounds apply to
+    "elapsed_time_seconds": 3.1                // Total optimization time incl. model preparation and extraction
+  },
+
+  // Planning calendar of the job (server 1.5.3+; absent in results stored by older servers)
+  "timespan": {
+    "period_start": "2026-12-31T23:00:00+00:00",   // UTC instants
+    "period_end": "2027-12-31T23:00:00+00:00",
+    "resolution": "1h",
+    "timezone": "Europe/Prague",                    // Planning timezone (2.1.1); "UTC" for legacy requests
+    "timezone_source": "explicit",                  // "explicit" | "legacy_utc" (request omitted timezone)
+    "timezone_rules_sha256": "3f1c...e9"            // Fingerprint of the timezone rules the server used (64 hex chars)
   }
 }
 ```
+
+**Result notes (hosted service):**
+
+- Results are retrieved with `GET /api/v1/jobs/{job_id}/result` and wrapped as `{"job_id", "status": "completed", "objective_value", "result": {...}}`; the object above is the `result` member (3.3).
+- The hosted service optimizes all devices of all submitted sites together as one site and reports them under the first site's `site_id`, with `sites_count: 1`. Give devices unique names across sites.
+- `solver_status` is `"Optimal"` when valid bounds meet an enabled optimality tolerance and `"Feasible"` when the solve stopped earlier (time limit, iteration limit, interrupt, or a stalled decomposition) with the best plan found so far. Before server 1.5.2 a job that hit the time limit was also reported as optimal.
+- `termination_reason` keeps the actual stop reason even when the bounds already meet a tolerance. Values include `optimal`, `absolute_gap`, `relative_gap`, `time_limit`, `iteration_limit`, `interrupt`, `objective_bound`, `objective_target`, `limit` and, for decomposed solves, `integer_recourse_stalled` (2.3.8, 3.2.1).
+- `objective_lower_bound` / `objective_upper_bound` include all objective constants and respect the objective sense: when maximizing profit the returned plan supplies the lower bound. The bounds certify the model that was solved, including its `soc_boundary_policy`; bounds of a `monthly_fixed` run say nothing about the `preserve` model.
+- `elapsed_time_seconds` covers model preparation, solving and result extraction; `solve_time_seconds` is solver time only. For a result recovered from a checkpoint after a timeout (3.2), `elapsed_time_seconds` is measured when that checkpoint was captured.
+- The `timespan` object carries the planning calendar of 2.1.1. `period_start` / `period_end` are UTC instants; `timezone_rules_sha256` identifies the exact rules used, for reproducibility.
 
 ### 2.8 Locked Reservations (Use Case 2)
 
@@ -842,6 +954,8 @@ For device planning with pre-committed ancillary services:
 ## 3. API Endpoints
 
 ### 3.1 Use Case 1: Optimal Bidding
+
+> **Not served by the hosted service since the 2026-09-11 release of server 1.5.2** (see the scope note at the top). Kept as reference for the operational contract.
 
 Generate optimal bid curves for DA market and ancillary services.
 
@@ -900,15 +1014,15 @@ Generate optimal bid curves for DA market and ancillary services.
 
 ### 3.2 Use Case 2: Device Planning
 
-Create operational schedule with locked ancillary reservations.
+Create an operating schedule (and, for investment planning, sizing decisions) for the site devices over the requested horizon.
 
-**Client Type:** ✅ **Operational or Investment**
+**Client Type:** ✅ **Investment** on the hosted service (operational access is reference material only, see the scope note at the top)
 
 **Endpoint:** `POST /api/v1/jobs/device-planning`
 
 **Access Control:**
-- ✅ Operational clients (`op_*`): Max 296 intervals, ANS features available
 - ✅ Investment clients (`inv_*`): Max 100,000 intervals, NO ANS features
+- Operational clients (`op_*`): not accepted by the hosted service since the 2026-09-11 release of server 1.5.2 (HTTP 401); the operational column below is reference material
 
 **Validation Rules by Client Type:**
 
@@ -916,52 +1030,51 @@ Create operational schedule with locked ancillary reservations.
 |-------|-------------|------------|
 | `timespan.resolution` | "15min" or "1h" | "1h" only |
 | `timespan` interval count | ≤ 296 | ≤ 100,000 |
+| `timespan.timezone` | - | IANA planning timezone; omission deprecated (see 2.1.1) |
 | `devices[].ancillary_services` | Allowed | **Forbidden** (must be null/omitted) |
-| `devices[].schedule` | Allowed | Allowed |
-| `locked_reservations` | Allowed | **Forbidden** (must be null/omitted) |
+| `devices[].schedule` | Allowed | Accepted (array lengths checked) but **not applied**, see 2.2.1 |
+| `locked_reservations`, `market_forecasts`, `opportunity_costs` | Allowed | **Forbidden** (must be null/omitted) |
 | `devices[].properties.capacity_reservation` / `power_sizing` / `capacity_sizing` | **Forbidden** (403) | Allowed (see 2.3.11) |
 | `investment_parameters` | Accepted (adds `investment_metrics` to the result) | Recommended (`discount_rate`, `project_lifetime_years`) |
 | `optimization_config.time_limit_seconds` | ≤ 300 | ≤ 3600 |
-| `optimization_config.mip_gap` | Accepted (0-0.1, default 0.01) | Accepted (0-0.1, default 0.01) |
+| `optimization_config.mip_gap` | - | Optional; any finite value ≥ 0 (see 3.2.1) |
+| `optimization_config.abs_gap` | - | Optional; any finite value ≥ 0, in EUR (see 3.2.1) |
+| `optimization_config.strategy` | - | `"auto"` (default), `"monolithic"`, `"decomposed"` (see 3.2.1) |
+| `optimization_config.soc_boundary_policy` | - | `"monthly_fixed"` (default), `"preserve"` (see 3.2.1) |
 
 **Investment parameters:** `investment_parameters` carries the global financial inputs only: `discount_rate` (0-0.5) and `project_lifetime_years` (1-50), both required when the object is present. When provided, the response includes `investment_metrics` with `annual_revenue_by_year` / `annual_costs_by_year`; the annual costs include all capacity-reservation charges (attributed to the year containing each billing period's start). NPV/IRR are computed client-side.
 
-**Timeout Enforcement:**
-The server enforces `time_limit_seconds` via Celery task timeout. If a job exceeds its specified timeout:
-- The solver is terminated with `SoftTimeLimitExceeded`
-- Job status is set to `failed` with `error_code: "SOLVER_TIMEOUT"`
-- Any partial results are discarded
+**Time limit and timeout (hosted service, since the 2026-09-11 release of server 1.5.2):**
+- `time_limit_seconds` is the job's budget once it starts running; request preparation counts against it, queue waiting does not. When it is omitted the server applies its configured default (900 seconds in the standard configuration). Requests above the maximum (3600 seconds in the standard configuration) are rejected with HTTP 400.
+- When the solver reaches the budget it stops and returns the best plan found so far: the job completes with `termination_reason: "time_limit"` (2.7). `solver_status` is `"Feasible"` and `is_optimal` is `false` unless the bounds already meet an enabled tolerance. If no plan exists at that point, the job fails with `error_code: "SOLVER_TIMEOUT"`. A tolerance (3.2.1) does not guarantee that the solve finishes before the budget runs out.
+- If the job is still running after its budget plus a processing allowance, it is stopped. If the server captured a complete intermediate plan during the solve, the job completes with that plan (its `elapsed_time_seconds` is the capture time); otherwise the job fails with `error_code: "SOLVER_TIMEOUT"`. Intermediate plans are not available for every model or strategy.
+- The hosted service runs one optimization at a time, in submission order across all users (first in, first out). A `pending` job waits for the jobs submitted before it.
 
-Requests with `time_limit_seconds` exceeding the client type maximum will receive HTTP 400 Bad Request.
-
-**Request Body:**
+**Request Body (investment):**
 
 ```json
 {
   "sites": [
     {
-      /* Site definition (see 2.4) */
-    },
-    {
-      /* Additional sites (optional) */
+      /* Site definition (see 2.4); market devices carry their own price arrays */
     }
   ],
   "timespan": {
-    "period_start": "2025-11-06T00:00:00+01:00",
-    "period_end": "2025-11-07T00:00:00+01:00",
-    "resolution": "15min"
-  },
-  "market_forecasts": {
-    "da_price_forecast": [30.0, 32.5, ...]
-  },
-  "locked_reservations": {
-    /* Pre-committed ancillary services (see 2.8) */
+    "period_start": "2027-01-01T00:00:00+01:00",
+    "period_end": "2028-01-01T00:00:00+01:00",
+    "resolution": "1h",
+    "timezone": "Europe/Prague"            // IANA planning timezone (2.1.1)
   },
   "optimization_config": {
-    "objective": "maximize_da_revenue",
-    "time_limit_seconds": 300,             // <= 300 operational, <= 3600 investment
-    "mip_gap": 0.01                        // Relative MIP optimality gap (0-0.1, default 0.01);
-                                           // 0 = prove full optimality unless the time limit expires first
+    "time_limit_seconds": 1800,            // <= 3600
+    "strategy": "auto",                    // "auto" | "monolithic" | "decomposed" (3.2.1)
+    "abs_gap": 100.0,                      // Absolute tolerance in EUR (3.2.1)
+    "mip_gap": null,                       // Relative tolerance as a fraction; null = none
+    "soc_boundary_policy": "monthly_fixed" // "monthly_fixed" | "preserve" (3.2.1)
+  },
+  "investment_parameters": {
+    "discount_rate": 0.08,
+    "project_lifetime_years": 15
   }
 }
 ```
@@ -972,12 +1085,82 @@ Requests with `time_limit_seconds` exceeding the client type maximum will receiv
 {
   "job_id": "660e8400-e29b-41d4-a716-446655440001",
   "status": "pending",
-  "created_at": "2025-11-06T10:35:00+01:00",
-  "message": "Planning job created successfully"
+  "message": "Job accepted and queued for processing",
+  "estimated_completion_seconds": 174      // Rough estimate, capped at the time limit
 }
 ```
 
+When `timespan.timezone` is omitted, `message` also carries the deprecation notice of 2.1.1.
+
+**Duplicate submissions.** A request identical to one the same user submitted in the last 24 hours that is still `pending`, `running` or `completed` is not queued again: the 202 response returns the existing `job_id` and its current `status`, with the same "accepted" message. Change the request (for example its `metadata`) to force a new job.
+
+#### 3.2.1 Optimization Configuration (Investment, API 1.5)
+
+The `optimization_config` object controls how the job is solved. All fields are optional.
+
+| Field | Accepted values | Default when omitted or `null` |
+|-------|-----------------|--------------------------------|
+| `time_limit_seconds` | Integer ≥ 1, up to the server maximum (3600 in the standard configuration) | Server default (900 in the standard configuration) |
+| `strategy` | `"auto"`, `"monolithic"`, `"decomposed"` | `"auto"` |
+| `mip_gap` | Finite number ≥ 0; a fraction (`0.01` = 1%) | No relative criterion |
+| `abs_gap` | Finite number ≥ 0, in objective units (EUR) | `1000` if `mip_gap` is also omitted/null; otherwise no absolute criterion |
+| `soc_boundary_policy` | `"monthly_fixed"`, `"preserve"` | `"monthly_fixed"` |
+
+Negative, infinite, NaN or boolean gap values, and unknown `strategy` / `soc_boundary_policy` values, are rejected at submission with HTTP 422.
+
+**Optimality tolerances (`mip_gap`, `abs_gap`).** The tolerances decide when the solver may stop and report a certified result:
+
+| Tolerances supplied | Stopping criteria in effect |
+|---------------------|-----------------------------|
+| Neither (or both `null`) | Absolute gap of 1000 EUR |
+| Only `abs_gap` | That absolute gap; no relative criterion |
+| Only `mip_gap` | That relative gap; no absolute criterion |
+| Both | Either criterion is enough to certify the result |
+
+An explicit `0` is kept as given (prove the optimum exactly, subject to the time limit). `mip_gap` has no upper bound since server 1.5.1; earlier servers rejected values above 0.1, and the 1.4 documentation gave it a default of 0.01, which no longer applies since the 2026-09-11 release of server 1.5.2 -- send `"mip_gap": 0.01` explicitly to request a 1% relative tolerance. A larger gap returns sooner with a looser guarantee.
+
+**Python client default differs from raw HTTP.** The Python investment client 1.5.5 (and its MCP tools) sends `abs_gap: 100` whenever the strategy is `decomposed`, `auto` or omitted and no `abs_gap` is given, even if `mip_gap` is set, and it rejects `abs_gap` below 1 EUR for those strategies before submission. A raw HTTP request that omits both gaps gets the server default of 1000 EUR instead, and the server itself accepts any `abs_gap` ≥ 0 with any strategy. The Python client also sends `time_limit_seconds: 300` unless told otherwise, where a raw request that omits it gets the server default (900 seconds in the standard configuration). Send `abs_gap` and `time_limit_seconds` explicitly if you need the same behaviour from both paths. The Python client omits `mip_gap` unless you set it; its MCP submission tool sends `mip_gap: 0.01` unless told to send `null`.
+
+**Strategy (`strategy`).**
+- `monolithic`: solves the whole horizon as one model.
+- `decomposed`: a decomposition approach intended for long horizons; it depends on the planning calendar (2.1.1). Not every model can be decomposed. An explicit `decomposed` request for an unsupported model fails with `error_code: "TRANSLATION_ERROR"` and a message naming the reason (for example a capacity-reservation tariff menu billed per `calendar_year`, or a `solver` other than the default `"highs"`).
+- `auto` (default): the server chooses. It runs `monolithic` for horizons shorter than 12 calendar months and whenever decomposition is not possible, and reports why in `summary.fallback_reason`.
+- The result reports `requested_strategy` and `used_strategy` (2.7). The selected `soc_boundary_policy` applies unchanged on a fallback.
+- A decomposed solve can stop when it cannot close the gap any further, for example with `exclusive_with` pairs (2.3.8). With a complete schedule in hand it completes with `termination_reason: "integer_recourse_stalled"`, `solver_status: "Feasible"` and `is_optimal: false`; the schedule satisfies every constraint and the objective bounds show how far from optimal it can be. Without one, the job fails with `error_code: "OPTIMIZATION_FAILED"`; resubmit with `strategy: "monolithic"`. Once a decomposed solve has started, `auto` does not fall back.
+
+**SOC boundary policy (`soc_boundary_policy`).**
+- `monthly_fixed` (default): every `battery` and `heat_accumulator` must hold exactly 0.5 of its installed energy capacity at each calendar-month end of the planning timezone (2.1.1; UTC for legacy requests) and at the end of the horizon, including a partial final month. For an optimizer-sized capacity this is half of the capacity actually built. The policy adds these anchors to any the device specifies; it does not change the opening stock (`initial_soc`). It requires `soc_anchor_target` 0.5 on every storage device (the default).
+- `preserve`: keeps only the SOC constraints the request specifies (`initial_soc`, anchors, degradation ceiling). Use it to let storage carry energy across month ends or to use another anchor target. To approximate a pre-1.5 run, also send `mip_gap: 0.01` and, where anchors are used, set `soc_anchor_target` explicitly (1.4 defaulted it to `initial_soc`).
+- The policy changes the model and therefore can change the plan and the optimum. The result's `soc_boundary_policy` names the model its bounds certify.
+
+**Certificates.** `is_optimal: true` means the reported bounds satisfy at least one enabled tolerance; it does not require `termination_reason` to be `optimal`. Always check `is_optimal` and the bounds rather than the job status: a `completed` job is not by itself an optimal one.
+
 ### 3.3 Get Job Status and Results
+
+**Hosted service (server 1.5.3+).** Status and result are two endpoints:
+
+- `GET /api/v1/jobs/{job_id}` returns the job status. Status is one of `pending`, `running`, `completed`, `failed`, `cancelled`. A failed job carries the stored `error_code` and `error_message` (returned through polling since server 1.5.3).
+- `GET /api/v1/jobs/{job_id}/result` returns the result of a `completed` job as `{"job_id", "status": "completed", "objective_value", "result"}`, where `result` has the shape of section 2.7 (`sites`, `summary`, `timespan`, and `investment_metrics` when requested). It returns HTTP 409 for a job that is not completed and HTTP 404 for an unknown job or an expired result.
+
+```json
+{
+  "job_id": "660e8400-e29b-41d4-a716-446655440001",
+  "status": "failed",
+  "created_at": "2026-11-30T10:30:00Z",
+  "started_at": "2026-11-30T10:30:05Z",
+  "completed_at": "2026-11-30T10:30:23Z",          // Also set when a job fails
+  "objective_value": null,
+  "solver_time": null,
+  "total_time": 18.2,
+  "error_code": "TRANSLATION_ERROR",
+  "error_message": "Request translation error: ...",
+  "suggestion": null
+}
+```
+
+Failure codes include `TRANSLATION_ERROR` (the request cannot be modelled as sent, for example an unsupported explicit `decomposed` request or a `monthly_fixed` request with an anchor target other than 0.5; not retried), `SOLVER_TIMEOUT` (3.2), `PROBLEM_INFEASIBLE`, `PROBLEM_UNBOUNDED`, `OPTIMIZATION_FAILED` and `INTERNAL_ERROR` (transient failures are retried before the job fails). A job that reaches its time limit with a plan is `completed`, not `failed` (3.2); check `summary.is_optimal`.
+
+The examples below show the original single-endpoint contract and are kept for reference.
 
 **Endpoint:** `GET /api/v1/jobs/{job_id}`
 
@@ -1079,6 +1262,8 @@ For Use Case 2:
 
 **Endpoint:** `DELETE /api/v1/jobs/{job_id}`
 
+**Hosted service:** only `pending` or `running` jobs can be cancelled; the response is the job status object of 3.3 with `status: "cancelled"`. Any other status returns HTTP 409. Cancellation of a running job shows in the API immediately; the optimization itself is stopped in the background.
+
 **Response (200 OK):**
 
 ```json
@@ -1104,7 +1289,7 @@ For Use Case 2:
 
 **Endpoint:** `DELETE /api/v1/jobs`
 
-**Client Type:** ✅ **Operational and Investment**
+**Client Type:** ✅ **Investment** (operational keys are not accepted by the hosted service)
 
 **Description:** Cancel all pending or running jobs for the authenticated user in a single request. Useful for cleanup when shutting down applications or when jobs are no longer needed.
 
@@ -1129,7 +1314,7 @@ For Use Case 2:
 **Behavior:**
 - Only affects jobs with status `pending` or `running`
 - Completed, failed, and already-cancelled jobs are unaffected
-- Celery worker tasks are revoked and terminated
+- A running optimization is stopped in the background; the job shows `cancelled` immediately
 - Returns count and list of cancelled job IDs
 - Returns `cancelled_count: 0` and empty list if no jobs to cancel
 
@@ -1144,7 +1329,28 @@ For Use Case 2:
 }
 ```
 
+### 3.6 Service Health and Capabilities
+
+**Endpoint:** `GET /health` (no API key required)
+
+**Response (200 OK):**
+
+```json
+{
+  "status": "healthy",
+  "version": "1.5.4",                 // Server version
+  "api_version": "1.5",               // API MAJOR.MINOR (compare with the client, see VERSIONING.md)
+  "features": ["planning_timezone"],  // Capabilities this server implements (server 1.5.3+)
+  "environment": "production",
+  "timestamp": "2026-11-30T10:30:00.000000"
+}
+```
+
+`features` lists capabilities that a version number alone does not establish. `planning_timezone` means the server honours `timespan.timezone` and returns result `timespan` metadata (2.1.1); servers without it ignore the field. Clients should check the feature before relying on named-zone calendars; the Python investment client 1.5.5 requires it before submitting (checked once per client instance).
+
 ## 4. Error Handling
+
+**Hosted service error shapes.** Requests that fail schema validation (field types and ranges, `timespan` / `timezone` / resolution rules including the 100,000-interval limit, price-array lengths, `exclusive_with` pairing, SOC anchor fields, unknown `strategy` / `soc_boundary_policy` values, gap values) are rejected with **HTTP 422** and a body of the form `{"detail": [{"loc": [...], "msg": "...", "type": "..."}]}`. Checks made after schema validation return **HTTP 400** with `{"detail": "..."}`, for example the time-limit cap, capacity-reservation rules, billing-calendar compatibility, profile and schedule array lengths, and a missing `value_per_mwh`. **HTTP 503** means the server could not load the planning timezone rules; retry later. None of these creates a job. Some input problems are found only when the job runs (for example degradation, opening-stock and SOC-policy conflicts) and fail the job with `TRANSLATION_ERROR`. Problems found once the job runs are reported through job status (`error_code`, `error_message`, section 3.3). The structured `error` objects below describe the original contract.
 
 ### 4.1 Validation Errors (400 Bad Request)
 
@@ -1160,7 +1366,7 @@ For Use Case 2:
       },
       {
         "field": "timespan.period_start",
-        "message": "Must be a valid ISO 8601 datetime with Europe/Prague timezone"
+        "message": "Must be an ISO 8601 datetime with a UTC offset that matches timespan.timezone (see 2.1.1)"
       },
       {
         "field": "site.devices[0].schedule.can_run",
@@ -1190,7 +1396,7 @@ For Use Case 2:
 }
 ```
 
-**Solver Timeout:**
+**Solver Timeout:** on the hosted service a job that reaches its time limit with a plan completes with `solver_status: "Feasible"` (3.2); `SOLVER_TIMEOUT` is reported only when no plan is available. Example of the original contract:
 ```json
 {
   "error": {
@@ -1455,6 +1661,8 @@ Investment client using 15-minute resolution:
 
 **Note:** Day-ahead prices are now included in market device properties (see section 5.1 for full site definition with market devices).
 
+**Note (hosted service):** the example below uses the operational contract (15-minute resolution, locked reservations) and is rejected by the hosted investment service. For an investment request see the request body in section 3.2 and the configuration in 3.2.1.
+
 ```json
 {
   "sites": [
@@ -1487,5 +1695,5 @@ Investment client using 15-minute resolution:
 ---
 
 **Document Status:** Draft
-**Last Updated:** 2026-01-31
-**Version:** 1.1
+**Last Updated:** 2026-11-30
+**Version:** 1.5 (API 1.5)
